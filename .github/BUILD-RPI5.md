@@ -9,6 +9,7 @@ The fork's previous `master` is kept as `le12`; LE 12.2 work is on `libreelec-12
 |---|---|
 | Cached RPi5 build workflow | `.github/workflows/build-rpi5.yml` |
 | Kodi patch: don't force `derived_merge=off` on MySQL 8.0+ (same results; "recently added" episode queries ~4× faster on MySQL 8.4) | `packages/mediacenter/kodi/patches/9001-mysql-keep-derived_merge-on-MySQL-8.patch` |
+| nano downloads from `ftp.gnu.org` (same tarball): `www.nano-editor.org` times out from GitHub runners and LE's mirror lacks 9.3 | `packages/tools/nano/package.mk` |
 
 Kodi is otherwise **stock** (whatever upstream LE pins). The `<cacheslowqueries>` change lives on AMoo-Miki/xbmc branch
 `Piers-cacheslowqueries` (22.0rc2-Piers + 1 commit) and is parked: first check whether stale listings still happen
