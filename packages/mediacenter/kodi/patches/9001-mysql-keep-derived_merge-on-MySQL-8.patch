@@ -1,0 +1,28 @@
+From: Miki
+Subject: [PATCH] mysql: only force derived_merge=off on MySQL < 8.0 and MariaDB
+
+Kodi sets optimizer_switch derived_merge=off on every MySQL connection as a
+MySQL 5.7 workaround (#8393). Measured on MySQL 8.4.13 against a 5.5k movie /
+33k episode library: identical result sets for all tested library and
+smart-playlist queries, and recently-added episode queries drop from ~510-546 ms
+to ~122 ms. Keep the old behaviour for MariaDB and MySQL < 8.0.
+---
+diff --git a/xbmc/dbwrappers/mysqldataset.cpp b/xbmc/dbwrappers/mysqldataset.cpp
+index f4eb36a..f83bbe4 100644
+--- a/xbmc/dbwrappers/mysqldataset.cpp
++++ b/xbmc/dbwrappers/mysqldataset.cpp
+@@ -191,6 +191,14 @@ void MysqlDatabase::configure_connection()
+   if (ret != MYSQL_OK)
+     throw DbErrors("Can't disable sql_mode ONLY_FULL_GROUP_BY: '%s' (%d)", db.c_str(), ret);
+ 
++  // derived_merge=off below is a MySQL 5.7 workaround (#8393). MySQL 8.0+ returns the same rows
++  // with derived_merge on and runs Kodi's views up to ~4x faster (e.g. episode_view ORDER BY
++  // dateAdded LIMIT n, used by "recently added" widgets), so leave the server default there.
++  // MariaDB and MySQL < 8.0 keep the old behaviour.
++  const std::string serverInfo = mysql_get_server_info(conn);
++  if (serverInfo.find("MariaDB") == std::string::npos && mysql_get_server_version(conn) >= 80000)
++    return;
++
+   // MySQL 5.7.6+: See #8393. Non-fatal if error, as not supported by MySQL 5.0.x
+   sqlcmd = "SELECT @@SESSION.optimizer_switch";
+   ret = mysql_real_query(conn, sqlcmd.c_str(), sqlcmd.size());
