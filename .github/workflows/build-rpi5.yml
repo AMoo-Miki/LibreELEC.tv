@@ -1,0 +1,210 @@
+# Fork-only workflow: build a LibreELEC RPi5 image on GitHub-hosted runners.
+#
+# Caching strategy (a cold RPi5 build is ~5-7h on a 4-vCPU runner, the hard
+# job limit is 6h, so caches are saved even when the build is cut short):
+#   * sources/  - downloaded tarballs, keyed on every package.mk
+#   * ccache    - compiler cache, one rolling entry; older entries are deleted
+#                 after each save so the 10 GB repo cache quota isn't wasted
+# A run that hits the build timeout still saves ccache and then fails with a
+# "re-run to continue" message: just re-run it, the next pass is mostly hits.
+#
+# Triggering: a push to main that changes anything other than *.md (an empty
+# commit is filtered out by paths-ignore), or Actions -> Build RPi5 -> Run
+# workflow / `gh workflow run build-rpi5.yml`.
+name: Build RPi5
+
+on:
+  workflow_dispatch:
+    inputs:
+      kodi_ref:
+        description: "Optional Kodi ref (branch/tag/sha) to build instead of the pinned PKG_VERSION. Resolved against kodi_repo, e.g. Piers-cacheslowqueries"
+        required: false
+        default: ""
+      kodi_repo:
+        description: "GitHub repo that kodi_ref is taken from"
+        required: false
+        default: "AMoo-Miki/xbmc"
+      ignore_ccache:
+        description: "Start with an empty ccache"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+concurrency:
+  group: build-rpi5-${{ github.ref }}
+  cancel-in-progress: false # a cancelled run would throw away its ccache
+
+permissions:
+  contents: read
+  actions: write # to prune old ccache entries
+
+env:
+  PROJECT: RPi
+  DEVICE: RPi5
+  ARCH: aarch64
+  LE_ROOT: /mnt/le
+  BUILD_DIR: /mnt/le/build
+  TARGET_DIR: /mnt/le/target
+  SOURCES_DIR: /home/runner/le-cache/sources
+  CCACHE_DIR: /home/runner/le-cache/ccache
+  # The toolchain gcc is rebuilt on every fresh runner, so the default
+  # compiler_check=mtime would turn every restored entry into a miss.
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 5G
+  CCACHE_KEY_PREFIX: le-ccache-rpi5-
+  # Minutes the build itself may run; leaves room for setup + cache upload
+  # inside the 360 min job limit.
+  BUILD_MINUTES: 300
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          df -h / /mnt
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell
+          sudo docker image prune --all --force >/dev/null || true
+          sudo mkdir -p "$LE_ROOT" && sudo chown "$USER:$USER" "$LE_ROOT"
+          mkdir -p "$BUILD_DIR" "$TARGET_DIR" "$SOURCES_DIR" "$CCACHE_DIR"
+          df -h / /mnt
+
+      - name: Install build dependencies
+        run: |
+          # Mirrors tools/docker/noble/Dockerfile (image-only, no addon toolchains)
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            curl bash bc gcc-14 cpp-14 g++-14 sed patch patchutils tar bzip2 gzip xz-utils zstd \
+            perl gawk gperf zip unzip diffutils lzop make file xfonts-utils xsltproc \
+            default-jre-headless python3 libc6-dev libncurses5-dev libjson-perl \
+            libxml-parser-perl libparse-yapp-perl rdfind git rsync
+          # The runner image already registers gcc and g++ as separate alternatives
+          # (so --slave fails). cpp is left alone: Ubuntu wires its alternative via
+          # /lib/cpp and re-registering it creates a symlink loop; LE's host
+          # builds go through gcc/g++.
+          for t in gcc g++; do
+            sudo update-alternatives --install /usr/bin/$t $t /usr/bin/$t-14 100
+            sudo update-alternatives --set $t /usr/bin/$t-14
+          done
+          gcc --version | head -1; g++ --version | head -1
+
+      - uses: actions/checkout@v7
+
+      - name: Override Kodi version
+        if: inputs.kodi_ref != ''
+        env:
+          KODI_REF: ${{ inputs.kodi_ref }}
+          KODI_REPO: ${{ inputs.kodi_repo }}
+        run: |
+          [[ "$KODI_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "bad kodi_repo"; exit 1; }
+          sha=$(git ls-remote "https://github.com/$KODI_REPO.git" "$KODI_REF" "$KODI_REF^{}" | tail -1 | cut -f1)
+          [ -n "$sha" ] || sha="$KODI_REF"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve $KODI_REF in $KODI_REPO"; exit 1; }
+          echo "Building Kodi $KODI_REPO@$sha ($KODI_REF)" | tee -a "$GITHUB_STEP_SUMMARY"
+          sed -i -e "s|^PKG_VERSION=.*|PKG_VERSION=\"$sha\"|" \
+                 -e "s|^PKG_SHA256=.*|PKG_SHA256=\"\"|" \
+                 -e "s|^PKG_URL=.*|PKG_URL=\"https://github.com/$KODI_REPO/archive/\${PKG_VERSION}.tar.gz\"|" \
+                 packages/mediacenter/kodi/package.mk
+          grep -E '^PKG_(VERSION|SHA256|URL)=' packages/mediacenter/kodi/package.mk
+
+      - name: LibreELEC local options
+        run: |
+          mkdir -p ~/.libreelec
+          echo 'CCACHE_CACHE_SIZE="5G"' > ~/.libreelec/options
+
+      - name: Restore sources cache
+        id: sources
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.SOURCES_DIR }}
+          key: le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}
+          restore-keys: le-sources-
+
+      - name: Restore ccache
+        if: ${{ !inputs.ignore_ccache }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+
+      - name: Build image
+        id: build
+        run: |
+          set +e
+          du -sh "$SOURCES_DIR" "$CCACHE_DIR" 2>/dev/null
+          timeout --signal=INT --kill-after=2m "${BUILD_MINUTES}m" make image
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          df -h / /mnt
+          if [ $rc -eq 124 ] || [ $rc -eq 130 ] || [ $rc -eq 137 ]; then
+            echo "::warning::Build stopped after ${BUILD_MINUTES} min. Caches will be saved; re-run this workflow to continue."
+            exit 0
+          fi
+          exit $rc
+
+      - name: ccache stats
+        if: always()
+        run: |
+          CCB=$(ls "$BUILD_DIR"/build.*/toolchain/bin/ccache 2>/dev/null | head -1)
+          { echo '### ccache'; echo '```'; ${CCB:-ccache} -s 2>&1 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save sources cache
+        if: always() && steps.build.outcome != 'skipped' && steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.SOURCES_DIR }}
+          key: le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}
+
+      - name: Save ccache
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prune older caches
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          keep="${CCACHE_KEY_PREFIX}${{ github.run_id }}-${{ github.run_attempt }}"
+          gh cache list -R "$GITHUB_REPOSITORY" --key "$CCACHE_KEY_PREFIX" --limit 100 --json key -q '.[].key' |
+            grep -vxF "$keep" | while read -r k; do echo "delete $k"; gh cache delete -R "$GITHUB_REPOSITORY" "$k"; done
+          # keep only the newest sources cache
+          gh cache list -R "$GITHUB_REPOSITORY" --key le-sources- --sort created_at --order desc --limit 100 --json key -q '.[1:][].key' |
+            while read -r k; do echo "delete $k"; gh cache delete -R "$GITHUB_REPOSITORY" "$k"; done
+
+      - name: Upload image
+        if: steps.build.outputs.rc == '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LibreELEC-RPi5-${{ github.sha }}
+          path: |
+            ${{ env.TARGET_DIR }}/*.img.gz
+            ${{ env.TARGET_DIR }}/*.img.gz.sha256
+            ${{ env.TARGET_DIR }}/*.tar
+            ${{ env.TARGET_DIR }}/*.tar.sha256
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: failure() || steps.build.outputs.rc != '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.BUILD_DIR }}/build.*/.threads/logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Partial build - re-run to continue
+        if: steps.build.outputs.rc != '0' && steps.build.outcome == 'success'
+        run: |
+          echo "Build timed out after ${BUILD_MINUTES} min; ccache was saved. Re-run this workflow." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
