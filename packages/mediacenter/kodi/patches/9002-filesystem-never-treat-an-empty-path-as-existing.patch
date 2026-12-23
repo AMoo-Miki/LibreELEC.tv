@@ -1,0 +1,49 @@
+From: Miki
+Subject: [PATCH] filesystem: never treat an empty path as existing
+
+CPosixDirectory::GetDirectory() appends a slash before calling opendir(), so
+since 5d207b1af2 listing an empty path (e.g. a widget whose path is empty)
+returns the root folder instead of failing. The listing is cached under an
+empty key, after which CFile::Exists("") is true.
+
+videodb:// paths that don't resolve to a file are looked up as "". With
+myvideos.stackvideos enabled, CFileItemList::Stack() then finds a VIDEO_TS.IFO
+in every TV show of a smart playlist and turns the shows into files: they no
+longer open, and Information does nothing.
+
+Fail on an empty path again, and never report one as existing.
+---
+ xbmc/filesystem/File.cpp                          | 4 ++++
+ xbmc/platform/posix/filesystem/PosixDirectory.cpp | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/xbmc/filesystem/File.cpp b/xbmc/filesystem/File.cpp
+index 8cd4426..6ff20fa 100644
+--- a/xbmc/filesystem/File.cpp
++++ b/xbmc/filesystem/File.cpp
+@@ -447,6 +447,10 @@ bool CFile::Exists(const std::string& strFileName, bool bUseCache /* = true */)
+ 
+ bool CFile::Exists(const CURL& file, bool bUseCache /* = true */)
+ {
++  // A cached listing of "/" has an empty key too, so the cache would report "" as existing
++  if (file.Get().empty())
++    return false;
++
+   CURL url(URIUtils::SubstitutePath(file));
+ 
+   try
+diff --git a/xbmc/platform/posix/filesystem/PosixDirectory.cpp b/xbmc/platform/posix/filesystem/PosixDirectory.cpp
+index b8a74cc..00d3f44 100644
+--- a/xbmc/platform/posix/filesystem/PosixDirectory.cpp
++++ b/xbmc/platform/posix/filesystem/PosixDirectory.cpp
+@@ -40,6 +40,10 @@ bool CPosixDirectory::GetDirectory(const CURL& url, CFileItemList& items)
+   if (IsAliasShortcut(root, true))
+     TranslateAliasShortcut(root);
+ 
++  // An empty path must not become "/": the listing would be cached under an empty key
++  if (root.empty())
++    return false;
++
+   if (!URIUtils::HasSlashAtEnd(root))
+     root.push_back('/');
+ 
