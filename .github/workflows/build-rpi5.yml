@@ -2,7 +2,8 @@
 #
 # Caching strategy (a cold RPi5 build is ~5-7h on a 4-vCPU runner, the hard
 # job limit is 6h, so caches are saved even when the build is cut short):
-#   * sources/  - downloaded tarballs, keyed on every package.mk
+#   * sources/  - downloaded tarballs, one rolling entry; saved on every run so
+#                 one saved by a failed build doesn't stay incomplete
 #   * ccache    - compiler cache, one rolling entry; older entries are deleted
 #                 after each save so the 10 GB repo cache quota isn't wasted
 # A run that hits the build timeout still saves ccache and then fails with a
@@ -118,12 +119,13 @@ jobs:
           echo 'CCACHE_CACHE_SIZE="5G"' > ~/.libreelec/options
 
       - name: Restore sources cache
-        id: sources
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.SOURCES_DIR }}
-          key: le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}
-          restore-keys: le-sources-
+          key: le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}-
+            le-sources-
 
       - name: Restore ccache
         if: ${{ !inputs.ignore_ccache }}
@@ -155,11 +157,11 @@ jobs:
           { echo '### ccache'; echo '```'; ${CCB:-ccache} -s 2>&1 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save sources cache
-        if: always() && steps.build.outcome != 'skipped' && steps.sources.outputs.cache-hit != 'true'
+        if: always() && steps.build.outcome != 'skipped'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.SOURCES_DIR }}
-          key: le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}
+          key: le-sources-${{ hashFiles('packages/**/package.mk', 'projects/RPi/**/package.mk') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save ccache
         if: always() && steps.build.outcome != 'skipped'
